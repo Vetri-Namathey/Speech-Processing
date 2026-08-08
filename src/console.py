@@ -19,6 +19,16 @@ from typing import Dict, Iterable, Optional
 
 import pandas as pd
 
+# huggingface_hub/transformers report download and checkpoint-loading progress
+# via `tqdm.auto`, which resolves to the ipywidgets notebook bar in a Jupyter
+# kernel. That bar only animates in a *connected* kernel — the same
+# static-render problem documented on progress() below — so it forces the
+# same import here to make every library's bars (ours and HF's) plain ANSI
+# text that replays correctly from a saved/reopened notebook.
+import tqdm.std
+import tqdm.auto
+tqdm.auto.tqdm = tqdm.std.tqdm
+
 LINE_WIDTH = 78
 KEY_WIDTH = 40
 
@@ -180,8 +190,6 @@ def print_architecture(model, model_name: str = "") -> None:
     stating numerically: the backbone stays frozen while a small set of
     rank-decomposition adapters carries the adaptation to pathological speech.
     """
-    import torch.nn as nn
-
     print_subheader(f"Architecture — {model_name or model.__class__.__name__}")
 
     total = sum(p.numel() for p in model.parameters())
@@ -203,8 +211,8 @@ def print_architecture(model, model_name: str = "") -> None:
     print_kv("TOTAL trainable", f"{trainable:,} / {total:,} "
                                 f"({100.0 * trainable / total:.2f}%)")
     if trainable < total:
-        print_note(f"The frozen remainder is wav2vec 2.0's pre-trained backbone — "
-                   f"only the adapters and head learn.")
+        print_note("The frozen remainder is wav2vec 2.0's pre-trained backbone — "
+                   "only the adapters and head learn.")
 
 
 def print_fold_progress(fold_id: str, index: int, total: int,
