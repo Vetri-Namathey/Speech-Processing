@@ -29,19 +29,21 @@ from src.console import (V, print_architecture, print_banner, print_fold_progres
 from src.praat import FEATURE_COLUMNS as PRAAT_FEATURE_COLUMNS
 from src.praat import load_praat_table
 from src.splits import (build_severity_folds, get_severity_split, iter_loso_folds,
-                        iter_screening_folds, sample_severity_folds)
+                        iter_screening_folds, iter_severity_loso_folds, sample_severity_folds)
 from src.training.checkpoint import load_checkpoint, save_checkpoint
-from src.training.data import (TASK_LABEL_COLUMN, build_loaders,
+from src.training.data import (TASK_LABEL_COLUMN, build_loaders, build_speaker_label_map,
                                compute_class_weights, stratified_train_val_split)
 from src.training.early_stopping import EarlyStopping
 from src.training.engine import EpochResult, build_optimizer, run_epoch
 from src.training.metrics import compute_confusion_matrix, compute_metrics
-from src.training.models import (MODEL_DESCRIPTIONS,
+from src.training.models import (MODEL_DESCRIPTIONS, SEVERITY_MODEL_NAME,
                                  MODELS_WITH_CACHEABLE_FROZEN_EMBEDDING,
                                  MODELS_REQUIRING_PRAAT, build_model)
-from src.training.reporting import (aggregate_fold_metrics, save_confusion_matrix,
+from src.training.reporting import (FOLD_CACHED, FOLD_COMPLETED, FOLD_FAILED,
+                                    FOLD_SKIPPED_DEADLINE, aggregate_fold_metrics,
+                                    describe_fold, record_fold, save_confusion_matrix,
                                     save_embeddings, save_metrics, save_predictions,
-                                    save_roc_curve)
+                                    save_roc_curve, summarize_registry)
 from src.training.utils import resolve_device, set_seed
 
 
@@ -87,8 +89,19 @@ class TrainingConfig:
     # Severity: None runs all 81 leave-one-per-class-out combinations (the
     # base-paper protocol); an int randomly subsamples that many combos
     # (src.splits.sample_severity_folds) — 81 folds x every ablation variant
-    # is the single largest GPU-time item in the training notebook.
+    # is the single largest GPU-time item in the training notebook. Only
+    # consulted when severity_protocol == "balanced_lopco" below.
     severity_fold_sample: Optional[int] = None
+
+    # Severity protocol switch (architecture plan Part 2, Component 1-2):
+    # "full_loso" (default, matches config.SEVERITY_PRIMARY_PROTOCOL) — the
+    # one-shot run's PRIMARY protocol, Leave-One-Speaker-Out across all 15
+    # dysarthric speakers, no speaker dropped for balance (src.splits.
+    # iter_severity_loso_folds). "balanced_lopco" — the legacy base-paper
+    # 3-per-class, 81 (or severity_fold_sample-subsampled) leave-one-per-
+    # class-out protocol (build_severity_folds/get_severity_split above),
+    # run only as an explicitly-labeled SECONDARY sanity check.
+    severity_protocol: str = config.SEVERITY_PRIMARY_PROTOCOL
 
     # 1 = every batch steps the optimizer (unchanged default behaviour). >1
     # accumulates that many batches' gradients before stepping, simulating a
@@ -107,6 +120,8 @@ def build_folds(df: pd.DataFrame, task: str, cfg: Optional["TrainingConfig"] = N
             yield from iter_screening_folds(df, cfg.screening_folds, cfg.seed)
         else:
             yield from iter_loso_folds(df)
+    elif cfg.severity_protocol == "full_loso":
+        yield from iter_severity_loso_folds(df)
     else:
         combos = build_severity_folds(df)
         if cfg.severity_fold_sample is not None:
@@ -181,15 +196,33 @@ def run_fold(fold_id: str, train_df: pd.DataFrame, test_df: pd.DataFrame,
 
     if cfg.limit_samples is not None:
         train_df = _limit_samples(train_df, cfg.limit_samples, label_column)
+        # Restrict val to train's (now-limited) speakers BEFORE capping it —
+        # src.training.data.build_loaders' speaker_label_map is built from
+        # this train_df alone and is documented to assume "val speakers are
+        # always a subset of this fold's training speakers". That holds
+        # naturally at full scale (~700 utterances/speaker), but capping
+        # train_df and val_df independently by class alone (not speaker) can
+        # otherwise leave a speaker in val_df with zero rows in the capped
+        # train_df, which crashes UASpeechDataset.__getitem__'s speaker_index
+        # lookup (KeyError) for the three-branch model — reproduced by the
+        # notebook's own SMOKE_RUN (limit_samples=16).
+        val_df = val_df[val_df["Speaker_ID"].isin(train_df["Speaker_ID"])]
         val_df = _limit_samples(val_df, max(2, cfg.limit_samples // 4), label_column)
         test_df = _limit_samples(test_df, cfg.limit_samples, label_column)
+
+    # Only meaningful for SEVERITY_MODEL_NAME (see build_model/GatedFusionModel's
+    # adversarial speaker head) — harmless to build unconditionally for every
+    # other model, since build_loaders only forwards it when the model actually
+    # needs the three-branch Dataset fields.
+    speaker_label_map = build_speaker_label_map(train_df)
 
     train_loader, val_loader, test_loader = build_loaders(
         train_df, val_df, test_df, cfg.batch_size, cfg.num_workers,
         pin_memory=(device.type == "cuda"), praat_table=praat_table,
-        frozen_embedding_table=frozen_embedding_table)
+        frozen_embedding_table=frozen_embedding_table, model_name=cfg.model,
+        speaker_label_map=speaker_label_map)
 
-    model = build_model(cfg.model, num_classes).to(device)
+    model = build_model(cfg.model, num_classes, num_speakers=len(speaker_label_map)).to(device)
     optimizer = build_optimizer(model, cfg.lr_head, cfg.lr_backbone, cfg.weight_decay)
     scheduler = ReduceLROnPlateau(optimizer, mode="min", factor=0.5,
                                   patience=max(1, cfg.patience // 2))
@@ -219,6 +252,7 @@ def run_fold(fold_id: str, train_df: pd.DataFrame, test_df: pd.DataFrame,
         print_architecture(model, cfg.model)
         print()
 
+    epochs_completed = 0
     for epoch in range(cfg.epochs):
         train_result = run_epoch(model, train_loader, criterion, optimizer, device,
                                  scaler, cfg.grad_clip, cfg.task, train=True,
@@ -239,6 +273,7 @@ def run_fold(fold_id: str, train_df: pd.DataFrame, test_df: pd.DataFrame,
             writer.add_scalar(f"Val/{name}", value, epoch)
         writer.add_scalar("LR", optimizer.param_groups[-1]["lr"], epoch)
 
+        epochs_completed = epoch + 1
         is_best = early_stopping.step(val_result.loss)
         if is_best:
             save_checkpoint(best_ckpt_path, model, optimizer, scheduler, scaler,
@@ -271,8 +306,10 @@ def run_fold(fold_id: str, train_df: pd.DataFrame, test_df: pd.DataFrame,
                      test_result.y_pred, test_result.y_prob, cfg.task)
     save_metrics(config.METRICS_DIR / run_name / f"{fold_id}.json",
                 {"fold": fold_id, "test_loss": test_result.loss, **test_result.metrics,
+                 "epochs_completed": epochs_completed,
                  "fold_time_s": fold_time_s, "train_time_s": train_time_s,
-                 "inference_time_s": inference_time_s})
+                 "inference_time_s": inference_time_s,
+                 **(test_result.extras or {})})
     save_confusion_matrix(
         config.CONFUSION_MATRIX_DIR / run_name / f"{fold_id}.png",
         compute_confusion_matrix(test_result.y_true, test_result.y_pred, cfg.task),
@@ -282,15 +319,28 @@ def run_fold(fold_id: str, train_df: pd.DataFrame, test_df: pd.DataFrame,
                    title=f"{run_name} — fold {fold_id}")
     save_embeddings(config.EMBEDDINGS_DIR / run_name / f"{fold_id}.npz",
                     test_result.embeddings, test_result.y_true, test_result.speaker_ids,
-                    test_result.filenames)
+                    test_result.filenames, branch_embeddings=test_result.branch_embeddings,
+                    gate_weights=test_result.gate_weights)
 
     writer.close()
     print_kv(f"Fold {fold_id} held-out test", ", ".join(
         f"{k}={v:.3f}" for k, v in test_result.metrics.items()))
 
     return ({"fold": fold_id, "test_loss": test_result.loss, **test_result.metrics,
+             "epochs_completed": epochs_completed,
              "fold_time_s": fold_time_s, "train_time_s": train_time_s,
              "inference_time_s": inference_time_s}, test_result)
+
+
+def _registry_kwargs(cfg: TrainingConfig, run_name: str, expected_folds: int) -> Dict:
+    """The run-identifying fields every record_fold() call in run_training shares."""
+    if cfg.task == "detection":
+        cv_protocol = cfg.cv_protocol
+    else:
+        cv_protocol = ("severity_loso" if cfg.severity_protocol == "full_loso"
+                       else "severity_lopco")
+    return {"run_name": run_name, "model": cfg.model, "task": cfg.task,
+            "cv_protocol": cv_protocol, "expected_folds": expected_folds}
 
 
 def run_training(df: pd.DataFrame, cfg: TrainingConfig,
@@ -339,8 +389,10 @@ def run_training(df: pd.DataFrame, cfg: TrainingConfig,
     if cfg.task == "detection":
         protocol = ("Leave-One-Speaker-Out" if cfg.cv_protocol != "screening"
                     else f"screening ({cfg.screening_folds}-fold, speaker-grouped)")
+    elif cfg.severity_protocol == "full_loso":
+        protocol = "full-population Leave-One-Speaker-Out (PRIMARY, all 15 dysarthric speakers)"
     else:
-        protocol = "balanced leave-one-speaker-per-class-out"
+        protocol = "balanced leave-one-speaker-per-class-out (SECONDARY, 3/class)"
         if cfg.severity_fold_sample is not None:
             protocol += f" (subsampled to {cfg.severity_fold_sample} of 81)"
 
@@ -382,10 +434,18 @@ def run_training(df: pd.DataFrame, cfg: TrainingConfig,
             print_note("REDUCED SCALE — this is a pipeline check, not a reportable result "
                        "(max_folds / limit_samples are set).")
 
+    registry_base = _registry_kwargs(cfg, run_name, n_folds)
     fold_metrics = []
     pooled_true, pooled_pred, pooled_prob, pooled_speakers = [], [], [], []
     failed_folds = []
     for i, (fold_id, train_df, test_df) in enumerate(fold_iter, start=1):
+        # Held-out composition is known before training and is recorded whatever
+        # the fold's outcome — so a fold that never ran still leaves a registry
+        # row saying which speakers it WOULD have covered. That is what lets
+        # summarize_registry() report honest coverage instead of silently
+        # shrinking the denominator to whatever happened to finish.
+        fold_description = describe_fold(test_df)
+
         # Resume support: a long unattended run (full 28-fold LOSO across six
         # model variants is realistically hours-to-days) can be interrupted
         # and restarted without redoing folds that already finished.
@@ -393,10 +453,23 @@ def run_training(df: pd.DataFrame, cfg: TrainingConfig,
         if cached is None and deadline is not None and time.monotonic() >= deadline:
             print_note(f"Time budget reached after {i - 1}/{n_folds} folds — "
                       "stopping early. Re-run this cell to resume.")
+            # Record every remaining fold as skipped, not merely this one: the
+            # run is stopping here, so all of them are equally un-evaluated and
+            # the registry should say so rather than leave them absent (absent
+            # is indistinguishable from "never configured").
+            for j, (skipped_id, _, skipped_test_df) in enumerate(fold_iter[i - 1:], start=i):
+                record_fold(**registry_base, fold_id=skipped_id, fold_index=j,
+                            status=FOLD_SKIPPED_DEADLINE,
+                            fold_description=describe_fold(skipped_test_df))
             break
         if cached is not None:
             metrics_dict, y_true, y_pred, y_prob, speakers = cached
             print_kv(f"Fold {fold_id}", "already completed — loaded from disk, skipping retrain")
+            record_fold(**registry_base, fold_id=fold_id, fold_index=i,
+                        status=FOLD_CACHED, fold_description=fold_description,
+                        num_classes_present=int(len(np.unique(y_true))),
+                        epochs_completed=metrics_dict.get("epochs_completed"),
+                        runtime_s=metrics_dict.get("fold_time_s"))
         else:
             try:
                 metrics_dict, test_result = run_fold(fold_id, train_df, test_df, cfg, device,
@@ -409,9 +482,16 @@ def run_training(df: pd.DataFrame, cfg: TrainingConfig,
                 print_status(f"Fold {fold_id} failed — skipping (see traceback below)", ok=False)
                 print(traceback.format_exc())
                 failed_folds.append(fold_id)
+                record_fold(**registry_base, fold_id=fold_id, fold_index=i,
+                            status=FOLD_FAILED, fold_description=fold_description)
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
                 continue
+            record_fold(**registry_base, fold_id=fold_id, fold_index=i,
+                        status=FOLD_COMPLETED, fold_description=fold_description,
+                        num_classes_present=metrics_dict.get("n_classes_present"),
+                        epochs_completed=metrics_dict.get("epochs_completed"),
+                        runtime_s=metrics_dict.get("fold_time_s"))
             y_true, y_pred, y_prob = test_result.y_true, test_result.y_pred, test_result.y_prob
             speakers = test_result.speaker_ids
             # Each fold builds a fresh model/optimizer/scaler (run_fold) that goes
@@ -458,12 +538,34 @@ def run_training(df: pd.DataFrame, cfg: TrainingConfig,
 
     print_subheader("Per-fold mean +/- std")
     print_table(summary.reset_index().rename(columns={"index": "metric"}))
-    if cfg.task == "detection":
+    if cfg.task == "detection" and cfg.cv_protocol != "screening":
         print()
         print_note("Every LOSO fold holds out ONE speaker, who is entirely one class, so "
-                   "per-fold precision / recall / specificity / AUROC above are")
-        print_note("degenerate — only 'accuracy' is meaningful per fold. The pooled "
-                   "numbers below are the ones comparable to the base paper.")
+                   "per-fold precision / recall / specificity / AUROC are undefined")
+        print_note("(reported as NaN, not 0 — see src.training.metrics). Only 'accuracy' "
+                   "is meaningful per fold; the pooled numbers below are the reportable ones.")
+
+    # Coverage before metrics, deliberately: a pooled number from 2 of 28 folds
+    # looks identical to one from 28 of 28, and the reader needs to know which
+    # they are looking at BEFORE they read the number.
+    coverage = summarize_registry()
+    this_run = coverage[coverage["run_name"] == run_name]
+    if not this_run.empty:
+        row = this_run.iloc[0]
+        print_subheader("Evaluation coverage")
+        print_kv("Folds completed", f"{int(row['completed_folds'])} / "
+                 f"{int(row['expected_folds'])}  ({row['coverage']:.1%})")
+        print_kv("Folds with >1 held-out class", int(row["valid_folds"]))
+        print_kv("Pooled set covers both classes", bool(row["pooled_has_both_classes"]))
+        print_kv("Run status", row["status"])
+        if row["status"] != "COMPLETED":
+            print_note(f"This run is {row['status']} — it did not reach its intended "
+                       f"{int(row['expected_folds'])} folds. The pooled metrics below "
+                       "describe only the folds that ran and are NOT a final result.")
+        if not row["pooled_has_both_classes"] and cfg.task == "detection":
+            print_note("The pooled held-out set contains only ONE class, so pooled "
+                       "precision / recall / F1 / AUROC are undefined (NaN). This run "
+                       "carries no evidence about detection performance.")
 
     print_metrics(pooled_metrics,
                   title="Pooled across all folds (base-paper-style LOSO reporting)")
