@@ -15,7 +15,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 from peft import LoraConfig, get_peft_model
-from transformers import Wav2Vec2Model
+from transformers import Wav2Vec2Config, Wav2Vec2Model
 
 from src import config
 
@@ -35,13 +35,37 @@ class DeepPathway(nn.Module):
     use_lora=False loads the plain backbone with every parameter frozen —
                    reproduces the base paper's frozen wav2vec 2.0 feature
                    extractor, used as an ablation baseline.
+    normalize_input=False (default) feeds the waveform to wav2vec2 exactly
+                   as src.preprocessing hands it over (unchanged behavior
+                   for every existing caller — the legacy fusion/concat/
+                   attention models in src/training/models.py and the
+                   frozen-embedding baseline in src/training/baseline.py).
+    normalize_input=True applies the checkpoint-compatible zero-mean/unit-
+                   variance normalization facebook/wav2vec2-base-960h's own
+                   Wav2Vec2FeatureExtractor performs (do_normalize=True) —
+                   per utterance, over that utterance's own valid samples
+                   only, so it carries no cross-utterance/fold statistics
+                   and cannot leak held-out-speaker information. Used by
+                   src.models.gated_fusion.GatedFusionModel only.
     """
 
-    def __init__(self, use_lora: bool = True):
+    def __init__(self, use_lora: bool = True, normalize_input: bool = False):
         super().__init__()
         self.use_lora = use_lora
-        backbone = Wav2Vec2Model.from_pretrained(
+        self.normalize_input = normalize_input
+        backbone_config = Wav2Vec2Config.from_pretrained(
             config.WAV2VEC_MODEL_NAME, token=config.HF_TOKEN)
+        if not config.WAV2VEC_APPLY_SPEC_AUGMENT:
+            # facebook/wav2vec2-base-960h is a CTC checkpoint whose weights
+            # omit masked_spec_embed. In Transformers 5.5.4, positive masking
+            # probabilities would instantiate that parameter randomly and use
+            # it during model.train(). Set both flags before construction so
+            # the learned branch contains no unpretrained masking component.
+            backbone_config.apply_spec_augment = False
+            backbone_config.mask_time_prob = 0.0
+            backbone_config.mask_feature_prob = 0.0
+        backbone = Wav2Vec2Model.from_pretrained(
+            config.WAV2VEC_MODEL_NAME, config=backbone_config, token=config.HF_TOKEN)
         # Kept as a direct reference to the (unwrapped) backbone so the
         # sample-length -> feature-length conversion below still works after
         # get_peft_model wraps it — get_peft_model wraps this same nn.Module
@@ -114,7 +138,47 @@ class DeepPathway(nn.Module):
         Returns:
             (batch, frames, 768) — ~199 frames for a 4-second clip.
         """
+        if self.normalize_input:
+            waveform = self._zero_mean_unit_var_norm(waveform, attention_mask)
         return self.wav2vec(waveform, attention_mask=attention_mask).last_hidden_state
+
+    @staticmethod
+    def _zero_mean_unit_var_norm(waveform: torch.Tensor,
+                                 attention_mask: Optional[torch.Tensor]) -> torch.Tensor:
+        """
+        Per-utterance zero-mean/unit-variance waveform normalization, exactly
+        matching transformers.Wav2Vec2FeatureExtractor.zero_mean_unit_var_norm
+        (the preprocessing facebook/wav2vec2-base-960h's own feature extractor
+        applies, do_normalize=True — verified against the live HF checkpoint
+        config). Statistics are computed from EACH utterance's own valid
+        (pre-padding) samples only: this is per-example, not a fold-level or
+        dataset-level statistic, so it carries no cross-utterance information
+        and cannot leak a held-out speaker's distribution into anything.
+
+        attention_mask (batch, samples), True/1 = real audio: when given, the
+        padded tail of the normalized waveform is forced back to exact zero
+        (matching HF's own convention) rather than left as an arbitrary
+        normalized padding value. None (single known-unpadded utterance)
+        normalizes over the whole tensor.
+        """
+        if attention_mask is None:
+            mean = waveform.mean(dim=-1, keepdim=True)
+            var = waveform.var(dim=-1, unbiased=False, keepdim=True)
+            return (waveform - mean) / torch.sqrt(var + 1e-7)
+
+        lengths = attention_mask.sum(dim=1)
+        normalized = waveform.clone()
+        for i in range(waveform.shape[0]):
+            length = int(lengths[i].item())
+            if length <= 0:
+                continue
+            valid = waveform[i, :length]
+            mean = valid.mean()
+            var = valid.var(unbiased=False)
+            normalized[i, :length] = (valid - mean) / torch.sqrt(var + 1e-7)
+            if length < waveform.shape[1]:
+                normalized[i, length:] = 0.0
+        return normalized
 
     def sequence_key_padding_mask(self, waveform: torch.Tensor,
                                   attention_mask: torch.Tensor) -> torch.Tensor:
@@ -157,7 +221,8 @@ class DeepPathway(nn.Module):
         counts = frame_mask.sum(dim=1).clamp(min=1.0)
         return summed / counts
 
-    def forward_all_layers(self, waveform: torch.Tensor) -> torch.Tensor:
+    def forward_all_layers(self, waveform: torch.Tensor,
+                           attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
         Every hidden-state layer (CNN feature-extractor output + all 12
         transformer layers), each mean-pooled over time — the base paper
@@ -169,12 +234,40 @@ class DeepPathway(nn.Module):
 
         Args:
             waveform: (batch, samples) raw 16 kHz audio.
+            attention_mask: (batch, samples) bool/long, True/1 for real audio.
+                When given, the per-layer mean-pool excludes padded frames,
+                exactly as forward() does.
+
+                This matters more here than anywhere else in the project.
+                Utterances are pad/truncated to a fixed 4-second window and the
+                median padding fraction of that window is ~86% (measured in
+                notebooks/01_data_pipeline.ipynb Stage 9), so an UNMASKED mean
+                is dominated by silence — roughly six parts padding to one part
+                speech. Leaving the mask off was how the Phase 2 SVM layer sweep
+                was originally computed, and it is the leading candidate
+                explanation for that reproduction landing at 82.25% against the
+                paper's 93.95%. Both variants are kept available so the
+                difference can be REPORTED as a diagnostic rather than silently
+                corrected — see src.training.baseline.
+
+                None (the default) preserves the original unmasked behaviour so
+                previously cached sweeps stay reproducible.
         Returns:
             (batch, 13, 768) mean-pooled embedding per layer.
         """
-        outputs = self.wav2vec(waveform, output_hidden_states=True)
+        outputs = self.wav2vec(waveform, attention_mask=attention_mask,
+                               output_hidden_states=True)
         hidden_states = torch.stack(outputs.hidden_states, dim=1)  # (B, 13, T, 768)
-        return hidden_states.mean(dim=2)
+        if attention_mask is None:
+            return hidden_states.mean(dim=2)
+
+        # One frame mask, broadcast across all 13 layers — every layer shares
+        # the same time axis, so the padded positions are identical throughout.
+        key_padding_mask = self.sequence_key_padding_mask(waveform, attention_mask)
+        frame_mask = (~key_padding_mask)[:, None, :, None].to(hidden_states.dtype)
+        summed = (hidden_states * frame_mask).sum(dim=2)           # (B, 13, 768)
+        counts = frame_mask.sum(dim=2).clamp(min=1.0)              # (B, 1, 1)
+        return summed / counts
 
     def trainable_parameter_summary(self) -> str:
         """Human-readable count of trainable (LoRA) vs frozen parameters."""
