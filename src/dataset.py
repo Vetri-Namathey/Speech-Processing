@@ -16,7 +16,11 @@ from torch.utils.data import Dataset
 from src import config
 from src.praat import praat_vector
 from src.preprocessing import (extract_mfcc_features_cached,
-                               load_and_preprocess_cached)
+                               extract_segmental_features_cached,
+                               extract_suprasegmental_features_cached,
+                               load_and_preprocess_cached,
+                               load_and_preprocess_supra_cached, mfcc_frame_count,
+                               normalize_segmental, normalize_suprasegmental)
 
 
 class UASpeechDataset(Dataset):
@@ -32,8 +36,54 @@ class UASpeechDataset(Dataset):
     def __init__(self, dataframe: pd.DataFrame,
                  praat_table: Optional[pd.DataFrame] = None,
                  praat_stats: Optional[Tuple] = None,
-                 frozen_embedding_table: Optional[Dict[str, np.ndarray]] = None):
+                 frozen_embedding_table: Optional[Dict[str, np.ndarray]] = None,
+                 include_mfcc: bool = True,
+                 include_three_branch: bool = False,
+                 speaker_label_map: Optional[Dict[str, int]] = None,
+                 segmental_stats: Optional[Tuple] = None,
+                 supra_stats: Optional[Tuple] = None):
         self.df = dataframe.reset_index(drop=True)
+
+        # Three-branch severity architecture only (src.models.gated_fusion) —
+        # adds "segmental" (43ch, speech-focused profile) and "supra" (3ch,
+        # temporal-preserving profile) tensors, plus "supra_valid_frames".
+        # False for every legacy model (default), which never reads these
+        # keys, matching include_mfcc's "absent key, no cost" convention.
+        self.include_three_branch = include_three_branch
+
+        # (mean, std) from src.preprocessing.segmental_standardizer /
+        # suprasegmental_standardizer, computed by src.training.data.build_loaders
+        # from ONE FOLD'S TRAIN SPLIT ONLY and reused unchanged for that fold's
+        # val/test Datasets — the same leakage discipline as praat_stats above.
+        # None (default) leaves segmental/supra raw/unnormalized, e.g. for any
+        # caller that builds a Dataset outside the fold machinery (notebooks,
+        # tests) without first computing fold statistics.
+        self.segmental_stats = segmental_stats
+        self.supra_stats = supra_stats
+
+        # Filename-keyed int speaker id for the GRL speaker head (see
+        # src.models.gated_fusion.SpeakerHead) — built per-fold from that
+        # fold's TRAINING speakers only (src.training.data.build_speaker_label_map),
+        # since which speakers are "in the fold" changes every LOSO fold.
+        # None (default, and always for the test split) means no
+        # "speaker_index" key — src.training.engine.run_epoch already treats
+        # a missing key as "this model doesn't need it" for every other
+        # optional field (praat, deep_embedding), so the adversarial loss is
+        # simply skipped wherever this is None (see GatedFusionModel.training_step).
+        self.speaker_label_map = speaker_label_map
+
+        # MFCC extraction (STFT + mel filterbank + DCT + two delta passes) runs
+        # per utterance on the DataLoader worker and is pure waste for the
+        # wav2vec2-only variants, which never read the tensor — deep_frozen and
+        # deep_lora discard it after it has been computed, collated, pinned and
+        # copied to the GPU. deep_frozen consumes a PRECOMPUTED embedding and
+        # runs no backbone forward pass at all, yet still benchmarked at ~194s
+        # per fold-epoch; that cost is almost entirely this.
+        #
+        # False emits a zero-size placeholder so the batch dict keeps its shape
+        # and src.training.engine.run_epoch needs no per-model branching.
+        # src.training.data.build_loaders sets it from the model name.
+        self.include_mfcc = include_mfcc
 
         if (praat_table is None) != (praat_stats is None):
             raise ValueError(
@@ -57,12 +107,25 @@ class UASpeechDataset(Dataset):
     def __getitem__(self, idx: int) -> dict:
         row = self.df.iloc[idx]
         waveform, waveform_length = load_and_preprocess_cached(row["Filepath"])
-        mfcc = extract_mfcc_features_cached(row["Filepath"])
+
+        if self.include_mfcc:
+            mfcc = extract_mfcc_features_cached(row["Filepath"])
+            # Raw (pre-pool) MFCC frame count derived from the audio itself, not
+            # from MFCC values — frames >= this index are the fixed-window's
+            # zero-padded tail, not real speech. AcousticPathway derives the same
+            # quantity internally from waveform_length (see valid_frame_count),
+            # so this is metadata for validation/visualization, not a second
+            # source of truth the model reads from.
+            mfcc_valid_frames = min(mfcc_frame_count(waveform_length), mfcc.shape[-1])
+        else:
+            mfcc = torch.empty(1, 3 * config.N_MFCC, 0)
+            mfcc_valid_frames = 0
 
         item = {
             "waveform": waveform,                                   # (1, 64000)
             "waveform_length": torch.tensor(waveform_length, dtype=torch.long),
             "mfcc": mfcc,                                           # (1, 39, frames)
+            "mfcc_valid_frames": torch.tensor(mfcc_valid_frames, dtype=torch.long),
             "group_label": torch.tensor(
                 config.GROUP_LABEL_MAP[row["Group"]], dtype=torch.long),
             "severity_label": torch.tensor(
@@ -83,5 +146,36 @@ class UASpeechDataset(Dataset):
         if self.frozen_embedding_table is not None:
             item["deep_embedding"] = torch.from_numpy(
                 self.frozen_embedding_table[row["Filepath"]]).float()
+
+        if self.include_three_branch:
+            segmental = extract_segmental_features_cached(row["Filepath"])  # (43, T)
+            supra = extract_suprasegmental_features_cached(row["Filepath"])  # (3, T)
+
+            # Segmental shares the speech-focused profile with MFCC, so its
+            # valid-frame count is the same waveform_length already computed
+            # above (not a second source of truth — mirrors mfcc_valid_frames).
+            segmental_valid_frames = min(mfcc_frame_count(waveform_length), segmental.shape[-1])
+
+            _, supra_valid_length = load_and_preprocess_supra_cached(row["Filepath"])
+            supra_valid_frames = min(mfcc_frame_count(supra_valid_length),
+                                     supra.shape[-1])
+
+            # Fold-scoped, leakage-safe channel normalization (see
+            # src.preprocessing.segmental_standardizer / suprasegmental_standardizer
+            # and src.training.data.build_loaders, which computes these stats from
+            # ONE FOLD'S TRAIN SPLIT ONLY). None (e.g. a Dataset built without
+            # fold statistics) leaves the raw extracted values unchanged.
+            if self.segmental_stats is not None:
+                segmental = normalize_segmental(segmental, segmental_valid_frames, self.segmental_stats)
+            if self.supra_stats is not None:
+                supra = normalize_suprasegmental(supra, supra_valid_frames, self.supra_stats)
+
+            item["segmental"] = segmental
+            item["supra"] = supra
+            item["supra_valid_frames"] = torch.tensor(supra_valid_frames, dtype=torch.long)
+
+        if self.speaker_label_map is not None:
+            item["speaker_index"] = torch.tensor(
+                self.speaker_label_map[row["Speaker_ID"]], dtype=torch.long)
 
         return item
