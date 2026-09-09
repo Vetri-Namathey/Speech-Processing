@@ -23,6 +23,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 import torch
 import torchaudio
@@ -41,6 +42,29 @@ def load_and_preprocess(filepath: str) -> Tuple[torch.Tensor, int]:
     speech must NOT be masked out the way padding must."""
     waveform, _ = _load_resampled(filepath)
     waveform, _ = vad_module.apply_vad(waveform, config.TARGET_SR)
+    return _pad_or_truncate(waveform)
+
+
+def load_and_preprocess_supra(filepath: str) -> Tuple[torch.Tensor, int]:
+    """
+    Temporal-preserving profile for the Suprasegmental branch ONLY (see
+    src.models.suprasegmental_pathway). Same Silero VAD trim as
+    load_and_preprocess (contiguous first-to-last speech, internal pauses
+    already preserved by design — src/vad.py), but with a wider
+    config.SUPRA_VAD_SPEECH_PAD_MS padding margin instead of
+    config.VAD_SPEECH_PAD_MS, to protect the onset/offset dynamics a
+    prosodic/temporal encoder needs from the tighter margin the
+    speech-focused profile uses for the Learned/Segmental branches.
+
+    Still pad/truncated to the same MAX_SAMPLES window as load_and_preprocess
+    (so both profiles' outputs collate into fixed-size batches identically),
+    with the real-audio length returned exactly as load_and_preprocess does,
+    for the same masking discipline (see mfcc_valid_frame_mask and
+    src.praat.extract_suprasegmental_sequence, which reads this value).
+    """
+    waveform, _ = _load_resampled(filepath)
+    waveform, _ = vad_module.apply_vad(waveform, config.TARGET_SR,
+                                       speech_pad_ms=config.SUPRA_VAD_SPEECH_PAD_MS)
     return _pad_or_truncate(waveform)
 
 
@@ -124,13 +148,105 @@ def build_mfcc_transform() -> torchaudio.transforms.MFCC:
     )
 
 
+def mfcc_frame_count(num_samples):
+    """Number of frames torchaudio.transforms.MFCC (center=True, its default)
+    produces for a waveform of `num_samples` samples, given
+    config.MEL_KWARGS["hop_length"]. Works on a plain int or a LongTensor
+    alike (only // and + are used), so it is the single source of truth for
+    both a fixed total frame count (config.MAX_SAMPLES) and a per-sample
+    valid-frame count derived from real audio length — see
+    src.models.acoustic_pathway.AcousticPathway.valid_frame_count, which
+    calls this instead of re-deriving the formula."""
+    return num_samples // config.MEL_KWARGS["hop_length"] + 1
+
+
+def mfcc_valid_frame_mask(total_frames: int, valid_length: int) -> torch.Tensor:
+    """Frame-level boolean mask over an MFCC/delta/delta-delta tensor with
+    `total_frames` frames: True = real audio-derived frame, False = frame
+    generated only from the fixed-window's zero-padded tail. Derived purely
+    from the post-VAD waveform's valid sample count (`valid_length`, see
+    load_and_preprocess) — never from MFCC values themselves, since a
+    genuinely low-energy voiced frame must not be mistaken for padding."""
+    valid_frames = min(mfcc_frame_count(valid_length), total_frames)
+    return torch.arange(total_frames) < valid_frames
+
+
 def extract_mfcc_features(waveform: torch.Tensor,
-                          mfcc_transform: torchaudio.transforms.MFCC) -> torch.Tensor:
-    """MFCC + delta + delta-delta, concatenated to 39 dims per frame."""
-    mfcc = mfcc_transform(waveform)
+                          mfcc_transform: torchaudio.transforms.MFCC,
+                          valid_length: Optional[int] = None) -> torch.Tensor:
+    """MFCC + delta + delta-delta, concatenated to 39 dims per frame.
+
+    `waveform` is normally the fixed-window (config.MAX_SAMPLES), zero-padded
+    tensor load_and_preprocess returns. Without `valid_length`, MFCC/delta/
+    delta-delta are computed straight over that padded waveform — the default,
+    for callers that only ever see the full window (e.g. the "before VAD, raw
+    padded" comparison panel in notebooks/02_feature_analysis.ipynb).
+
+    When `valid_length` is given, the transform instead runs only over the
+    real-audio prefix `waveform[:, :valid_length]`, and the result is
+    zero-padded back out to the same frame count the full waveform would have
+    produced. This matters for compute_deltas: its filter looks a few frames
+    ahead/behind, so computing it on the full padded waveform smears the real/
+    padding boundary into the last few *valid* frames as a spurious edge
+    artifact. Slicing to valid_length first keeps every delta true to only
+    real audio; only the explicit pad step afterward introduces zeros.
+    """
+    total_frames = mfcc_frame_count(waveform.shape[-1])
+    source = waveform
+    if valid_length is not None and 0 < valid_length < waveform.shape[-1]:
+        source = waveform[:, :valid_length]
+
+    mfcc = mfcc_transform(source)
     delta = torchaudio.functional.compute_deltas(mfcc)
     delta2 = torchaudio.functional.compute_deltas(delta)
-    return torch.cat([mfcc, delta, delta2], dim=1)           # (1, 39, frames)
+    features = torch.cat([mfcc, delta, delta2], dim=1)       # (1, 39, frames)
+
+    if features.shape[-1] < total_frames:
+        features = torch.nn.functional.pad(features, (0, total_frames - features.shape[-1]))
+    elif features.shape[-1] > total_frames:
+        features = features[..., :total_frames]
+    return features
+
+
+def validate_mfcc_output(features: torch.Tensor, valid_length: int,
+                         mask: Optional[torch.Tensor] = None) -> None:
+    """Sanity-check one extract_mfcc_features() output. Raises ValueError with
+    a specific message on the first violation found; returns None (silently)
+    when everything checks out. Not called on the training hot path — this is
+    for notebook/debugging use, where a caught bug is worth the extra pass
+    over the tensor.
+    """
+    expected_dim = 3 * config.N_MFCC
+    if features.dim() not in (2, 3):
+        raise ValueError(f"expected a (C, T) or (1, C, T) MFCC tensor, got shape {tuple(features.shape)}")
+    channel_dim = -2
+    if features.shape[channel_dim] != expected_dim:
+        raise ValueError(
+            f"MFCC channel dim is {features.shape[channel_dim]}, expected "
+            f"3 * N_MFCC = {expected_dim} (mfcc + delta + delta-delta)")
+
+    total_frames = features.shape[-1]
+    if torch.isnan(features).any():
+        raise ValueError("MFCC features contain NaN")
+    if torch.isinf(features).any():
+        raise ValueError("MFCC features contain Inf")
+
+    valid_frames = mfcc_frame_count(valid_length)
+    if valid_frames <= 0:
+        raise ValueError(f"valid_length={valid_length} produced zero valid frames")
+    if valid_frames > total_frames:
+        raise ValueError(
+            f"valid frame count ({valid_frames}) exceeds padded frame count "
+            f"({total_frames}) — valid_length is longer than the fixed window")
+
+    if mask is not None:
+        if mask.shape[-1] != total_frames:
+            raise ValueError(
+                f"mask length ({mask.shape[-1]}) does not match feature frame "
+                f"count ({total_frames})")
+        expected_mask = mfcc_valid_frame_mask(total_frames, valid_length)
+        if not torch.equal(mask.bool(), expected_mask):
+            raise ValueError("mask does not match the frame count implied by valid_length")
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +288,243 @@ def load_and_preprocess_cached(filepath: str) -> Tuple[torch.Tensor, int]:
 
 @lru_cache(maxsize=config.PREPROCESS_CACHE_SIZE)
 def extract_mfcc_features_cached(filepath: str) -> torch.Tensor:
-    """Same contract as extract_mfcc_features, memoized per (process, filepath)."""
-    waveform, _ = load_and_preprocess_cached(filepath)
-    return extract_mfcc_features(waveform, _shared_mfcc_transform())
+    """Same contract as extract_mfcc_features, memoized per (process, filepath).
+    Passes the VAD-trimmed waveform's valid_length through so delta/delta-delta
+    are computed only over real audio, not smeared across the padded tail —
+    see extract_mfcc_features's docstring."""
+    waveform, valid_length = load_and_preprocess_cached(filepath)
+    return extract_mfcc_features(waveform, _shared_mfcc_transform(), valid_length=valid_length)
+
+
+@lru_cache(maxsize=config.PREPROCESS_CACHE_SIZE)
+def load_and_preprocess_supra_cached(filepath: str) -> Tuple[torch.Tensor, int]:
+    """Same contract as load_and_preprocess_supra, memoized per (process, filepath)."""
+    return load_and_preprocess_supra(filepath)
+
+
+@lru_cache(maxsize=config.PREPROCESS_CACHE_SIZE)
+def extract_segmental_extra_features_cached(filepath: str) -> torch.Tensor:
+    """
+    Framewise formants F1-F3 + HNR (src.praat.extract_segmental_extra_sequence),
+    on the SPEECH-FOCUSED profile (same audio MFCC uses), memoized per
+    (process, filepath) exactly like extract_mfcc_features_cached — this is
+    the expensive per-frame Praat query pass (see that function's runtime
+    note), so caching it is what keeps repeated epochs/folds affordable.
+
+    Returns a (4, total_frames) float32 tensor: f1_hz, f2_hz, f3_hz, hnr_db,
+    aligned frame-for-frame with extract_mfcc_features_cached's output.
+    """
+    from src.praat import extract_segmental_extra_sequence
+
+    waveform, valid_length = load_and_preprocess_cached(filepath)
+    total_frames = mfcc_frame_count(waveform.shape[-1])
+    sequences = extract_segmental_extra_sequence(
+        waveform.squeeze(0).numpy(), config.TARGET_SR, valid_length, total_frames)
+    return torch.from_numpy(
+        np.stack([sequences["f1_hz"], sequences["f2_hz"],
+                 sequences["f3_hz"], sequences["hnr_db"]], axis=0))
+
+
+@lru_cache(maxsize=config.PREPROCESS_CACHE_SIZE)
+def extract_segmental_features_cached(filepath: str) -> torch.Tensor:
+    """MFCC+delta+delta-delta (39 channels) concatenated with framewise
+    formant+HNR (4 channels) along the channel axis -> (43, frames), the
+    Segmental branch's full input (config.SEGMENTAL_CHANNELS — see
+    src.models.segmental_pathway.SegmentalPathway)."""
+    mfcc = extract_mfcc_features_cached(filepath).squeeze(0)         # (39, T)
+    extra = extract_segmental_extra_features_cached(filepath)        # (4, T)
+    return torch.cat([mfcc, extra], dim=0)                           # (43, T)
+
+
+@lru_cache(maxsize=config.PREPROCESS_CACHE_SIZE)
+def extract_suprasegmental_features_cached(filepath: str) -> torch.Tensor:
+    """
+    Framewise F0 (semitones) + voicing mask + intensity
+    (src.praat.extract_suprasegmental_sequence), on the TEMPORAL-PRESERVING
+    profile, memoized per (process, filepath).
+
+    Returns a (3, total_frames) float32 tensor: f0_semitones, voicing,
+    intensity_db, on the SAME frame grid as the segmental/MFCC branches
+    (both use mfcc_frame_count(MAX_SAMPLES) frames) even though the two
+    profiles' VAD spans differ — only the padding boundary (valid_length)
+    differs between them, not the fixed total_frames axis length.
+    """
+    from src.praat import extract_suprasegmental_sequence
+
+    waveform, valid_length = load_and_preprocess_supra_cached(filepath)
+    total_frames = mfcc_frame_count(waveform.shape[-1])
+    sequences = extract_suprasegmental_sequence(
+        waveform.squeeze(0).numpy(), config.TARGET_SR, valid_length, total_frames)
+    return torch.from_numpy(
+        np.stack([sequences["f0_semitones"], sequences["voicing"],
+                 sequences["intensity_db"]], axis=0))
+
+
+# ---------------------------------------------------------------------------
+# Fold-scoped channel-wise standardization for the three-branch model's
+# framewise inputs (Segmental 43ch, Suprasegmental 3ch) — mirrors
+# src.praat.praat_standardizer/praat_vector's leakage discipline exactly:
+# statistics are computed from a fold's TRAIN split filepaths only, then
+# applied unchanged to that fold's val/test items, so the held-out LOSO
+# speaker never contributes to its own normalization.
+#
+# Raw per-file features stay in extract_segmental_features_cached /
+# extract_suprasegmental_features_cached above (fold-agnostic, cached once
+# and reused by every fold); only the mean/std statistics differ per fold,
+# so normalization is applied separately, at __getitem__ time (see
+# src.dataset.UASpeechDataset), not baked into the cache.
+#
+# Statistics are computed over VALID (non-padded) frames only — the
+# fixed 401-frame window is ~85% zero-padding on the median utterance (see
+# notebooks/01_data_pipeline.ipynb Stage 9), and letting that padding
+# dominate the mean/std would both mis-center every real value and hide
+# the real cross-channel scale difference (MFCC ~O(10), formant Hz ~O(1e3),
+# HNR/intensity dB ~O(10)) that motivates normalizing at all.
+# ---------------------------------------------------------------------------
+
+def _channel_mean_std(sum_, sum_sq, count) -> Tuple[np.ndarray, np.ndarray]:
+    """Shared mean/std-from-accumulators finish-up, with the same
+    constant-feature and non-finite guards as src.praat.praat_standardizer.
+
+    `count` may be a single scalar (every channel accumulated over the same
+    number of frames — segmental_standardizer) or a per-channel array
+    (channels accumulated over different frame subsets — e.g.
+    suprasegmental_standardizer's F0 channel, which is restricted to voiced
+    frames only while intensity uses every valid frame). A channel with
+    zero count falls back to (mean=0, std=1), same as the old all-zero case."""
+    count = np.asarray(count, dtype=np.float64)
+    n = sum_.shape[0]
+    no_data = (count == 0)
+    safe_count = np.where(no_data, 1.0, count)
+    mean = (sum_ / safe_count)
+    var = np.clip(sum_sq / safe_count - mean ** 2, 0.0, None)
+    std = np.sqrt(var).astype(np.float32)
+    mean = mean.astype(np.float32)
+    invalid = no_data | ~np.isfinite(std) | (std == 0)
+    std = np.broadcast_to(std, (n,)).copy()
+    mean = np.broadcast_to(mean, (n,)).copy()
+    std[np.broadcast_to(invalid, (n,))] = 1.0
+    mean[np.broadcast_to(no_data | ~np.isfinite(mean), (n,))] = 0.0
+    return mean, std
+
+
+def segmental_standardizer(filepaths) -> Tuple[np.ndarray, np.ndarray]:
+    """Channel-wise (43,) mean/std of extract_segmental_features_cached's
+    output, accumulated over only the VALID (speech-focused-profile,
+    pre-padding) frames of the given filepaths — pass a fold's TRAIN split
+    filepaths only (see src.training.data.build_loaders), the same
+    leakage-safe convention as praat_standardizer(table, filenames)."""
+    n = config.SEGMENTAL_CHANNELS
+    sum_ = np.zeros(n, dtype=np.float64)
+    sum_sq = np.zeros(n, dtype=np.float64)
+    count = 0
+    for filepath in filepaths:
+        features = extract_segmental_features_cached(filepath).numpy()   # (43, T)
+        _, valid_length = load_and_preprocess_cached(filepath)
+        valid_frames = min(mfcc_frame_count(valid_length), features.shape[-1])
+        if valid_frames <= 0:
+            continue
+        valid = features[:, :valid_frames].astype(np.float64)
+        sum_ += valid.sum(axis=1)
+        sum_sq += (valid ** 2).sum(axis=1)
+        count += valid_frames
+    return _channel_mean_std(sum_, sum_sq, count)
+
+
+def normalize_segmental(features: torch.Tensor, valid_frames: int,
+                        stats: Tuple[np.ndarray, np.ndarray]) -> torch.Tensor:
+    """Apply segmental_standardizer's (mean, std) channel-wise to one
+    (43, T) tensor: (x - mean) / std over every frame, then the padded tail
+    (frames >= valid_frames) is forced back to exact zero — matching
+    extract_mfcc_features's own valid-then-repad convention (see its
+    docstring: "only the explicit pad step ... introduces zeros") rather
+    than reintroducing a nonzero value into frames every downstream
+    masked-pool already excludes."""
+    mean, std = stats
+    mean_t = torch.as_tensor(mean, dtype=features.dtype).unsqueeze(-1)
+    std_t = torch.as_tensor(std, dtype=features.dtype).unsqueeze(-1)
+    normalized = (features - mean_t) / std_t
+    if 0 <= valid_frames < normalized.shape[-1]:
+        normalized[:, valid_frames:] = 0.0
+    return normalized
+
+
+# Suprasegmental channel order, matching extract_suprasegmental_sequence's
+# returned dict order (f0_semitones, voicing, intensity_db) and the (3, T)
+# stacking above — kept as named indices rather than magic numbers so the
+# "skip the voicing channel" logic below is self-explanatory.
+SUPRA_F0_CHANNEL, SUPRA_VOICING_CHANNEL, SUPRA_INTENSITY_CHANNEL = 0, 1, 2
+SUPRA_CONTINUOUS_CHANNELS = (SUPRA_F0_CHANNEL, SUPRA_INTENSITY_CHANNEL)
+
+
+def suprasegmental_standardizer(filepaths) -> Tuple[np.ndarray, np.ndarray]:
+    """Channel-wise (2,) mean/std for the CONTINUOUS suprasegmental channels
+    only — f0_semitones and intensity_db — accumulated over VALID
+    (temporal-preserving-profile) frames of the given filepaths. The binary
+    voicing channel is deliberately excluded: it is already a well-scaled
+    {0, 1} indicator, and standardizing it would destroy the "1 = real pitch
+    estimate, 0 = unvoiced/invalid" semantics src.praat.praat.py's module
+    docstring and src/vad.py's masking discipline both depend on.
+
+    F0 statistics are accumulated over VOICED valid frames only. Unvoiced
+    valid frames carry extract_suprasegmental_sequence's explicit "0 = no
+    pitch estimate" sentinel (see its docstring: "Do not fabricate a contour
+    through unvoiced frames"), not a real pitch value — folding those zeros
+    into the F0 mean/std would bias both toward the sentinel and, after
+    normalize_suprasegmental applies them, turn every unvoiced frame's exact
+    0 into a fabricated nonzero pseudo-pitch value, exactly the outcome the
+    extraction step goes out of its way to avoid. Intensity has no such
+    sentinel (Praat reports a real energy value on unvoiced frames too), so
+    it is still accumulated over every valid frame."""
+    n = len(SUPRA_CONTINUOUS_CHANNELS)
+    sum_ = np.zeros(n, dtype=np.float64)
+    sum_sq = np.zeros(n, dtype=np.float64)
+    count = np.zeros(n, dtype=np.float64)
+    for filepath in filepaths:
+        features = extract_suprasegmental_features_cached(filepath).numpy()   # (3, T)
+        _, valid_length = load_and_preprocess_supra_cached(filepath)
+        valid_frames = min(mfcc_frame_count(valid_length), features.shape[-1])
+        if valid_frames <= 0:
+            continue
+        voiced = features[SUPRA_VOICING_CHANNEL, :valid_frames].astype(bool)
+        for i, channel in enumerate(SUPRA_CONTINUOUS_CHANNELS):
+            frame_values = features[channel, :valid_frames].astype(np.float64)
+            selected = frame_values[voiced] if channel == SUPRA_F0_CHANNEL else frame_values
+            if selected.size == 0:
+                continue
+            sum_[i] += selected.sum()
+            sum_sq[i] += (selected ** 2).sum()
+            count[i] += selected.size
+    return _channel_mean_std(sum_, sum_sq, count)
+
+
+def normalize_suprasegmental(features: torch.Tensor, valid_frames: int,
+                             stats: Tuple[np.ndarray, np.ndarray]) -> torch.Tensor:
+    """Apply suprasegmental_standardizer's (mean, std) to ONLY the
+    f0_semitones and intensity_db channels of one (3, T) tensor; the
+    voicing channel (index SUPRA_VOICING_CHANNEL) passes through
+    untouched, preserving its {0, 1} meaning. The padded tail of the
+    normalized channels is forced back to exact zero, same convention as
+    normalize_segmental.
+
+    F0's unvoiced-frame sentinel (exact 0, disambiguated by the voicing
+    channel — see extract_suprasegmental_sequence's docstring) is likewise
+    forced back to exact zero AFTER normalization, at every unvoiced frame
+    (valid or padded — the padded tail is already unvoiced by construction,
+    so this one rule subsumes the padded-tail zeroing for F0). Without this,
+    (0 - mean) / std is a nonzero constant, fabricating a pseudo-pitch value
+    on every unvoiced frame — see suprasegmental_standardizer's docstring.
+    Intensity has no such sentinel, so only its padded tail is re-zeroed."""
+    mean, std = stats
+    normalized = features.clone()
+    continuous = features[list(SUPRA_CONTINUOUS_CHANNELS), :]
+    mean_t = torch.as_tensor(mean, dtype=features.dtype).unsqueeze(-1)
+    std_t = torch.as_tensor(std, dtype=features.dtype).unsqueeze(-1)
+    normalized_continuous = (continuous - mean_t) / std_t
+    if 0 <= valid_frames < normalized_continuous.shape[-1]:
+        normalized_continuous[:, valid_frames:] = 0.0
+    for i, channel in enumerate(SUPRA_CONTINUOUS_CHANNELS):
+        normalized[channel] = normalized_continuous[i]
+    unvoiced = features[SUPRA_VOICING_CHANNEL] == 0
+    normalized[SUPRA_F0_CHANNEL][unvoiced] = 0.0
+    return normalized
