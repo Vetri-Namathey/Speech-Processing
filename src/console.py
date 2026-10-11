@@ -1,36 +1,19 @@
 """
-Console reporting.
-
-Every stage of the pipeline prints through this module, so a run reads as a
-single coherent report rather than a scroll of ad-hoc print() calls. The output
-is written to be read by a speech-processing audience: stages are named for the
-signal-processing operations they perform (short-time analysis, Mel filterbank,
-cepstral analysis via DCT, linear-prediction formant estimation), and the
-architecture summary reports each pathway's dimensionality and trainable
-parameter count rather than an opaque module dump.
-
-Unicode box-drawing is used where the terminal supports it and degrades to ASCII
-where it does not (Windows consoles under cp1252), so the same code renders
-correctly in a notebook and in a piped log.
+Console reporting: section banners, aligned key/value lines, status and note
+lines, tables, and progress bars, so a run reads as one coherent report.
+Unicode box-drawing where the console supports it, ASCII otherwise.
 """
 
 import sys
-from typing import Dict, Iterable, Optional
+import time
+from typing import Optional
 
 import pandas as pd
 
-# huggingface_hub/transformers report download and checkpoint-loading progress
-# via `tqdm.auto`, which resolves to the ipywidgets notebook bar in a Jupyter
-# kernel. That bar only animates in a *connected* kernel — the same
-# static-render problem documented on progress() below — so it forces the
-# same import here to make every library's bars (ours and HF's) plain ANSI
-# text that replays correctly from a saved/reopened notebook.
-import tqdm.std
-import tqdm.auto
-tqdm.auto.tqdm = tqdm.std.tqdm
-
 LINE_WIDTH = 78
 KEY_WIDTH = 40
+
+PROGRESS_INTERVAL_S = 30.0
 
 
 def _supports_unicode() -> bool:
@@ -49,15 +32,11 @@ _UNICODE = _supports_unicode()
 if _UNICODE:
     H_HEAVY, H_LIGHT, V = "═", "─", "│"
     TL, TR, BL, BR = "╔", "╗", "╚", "╝"
-    TICK, CROSS, ARROW, BULLET = "✓", "✗", "→", "•"
-    BLOCK_FULL, BLOCK_EMPTY = "█", "░"
-    DELTA = "Δ"
+    TICK, CROSS, BULLET = "✓", "✗", "•"
 else:
     H_HEAVY, H_LIGHT, V = "=", "-", "|"
     TL, TR, BL, BR = "+", "+", "+", "+"
-    TICK, CROSS, ARROW, BULLET = "OK", "X", "->", "*"
-    BLOCK_FULL, BLOCK_EMPTY = "#", "."
-    DELTA = "d"
+    TICK, CROSS, BULLET = "OK", "X", "*"
 
 
 # ---------------------------------------------------------------------------
@@ -120,133 +99,145 @@ def print_series(series: pd.Series, indent: int = 2) -> None:
     print("\n".join(pad + line for line in series.to_string().splitlines()))
 
 
-# ---------------------------------------------------------------------------
-# Domain-specific reporting
-# ---------------------------------------------------------------------------
-def print_metrics(metrics: Dict[str, float], title: str = "Metrics",
-                  highlight: Iterable[str] = ("accuracy", "f1")) -> None:
-    """
-    A metric block with a bar per value, so relative performance is legible at a
-    glance instead of requiring the reader to compare decimals.
-
-    All six metrics here are in [0, 1] (accuracy, precision, recall/sensitivity,
-    specificity, F1, AUROC), which is what makes a shared bar scale meaningful.
-    """
-    print_subheader(title)
-    highlight = set(highlight)
-
-    for name, value in metrics.items():
-        if value is None or not isinstance(value, (int, float)):
-            continue
-        if value != value:                                  # NaN
-            print(f"  {name:<14} {'':<22}   undefined (a class was absent)")
-            continue
-
-        filled = int(round(max(0.0, min(1.0, float(value))) * 20))
-        bar = BLOCK_FULL * filled + BLOCK_EMPTY * (20 - filled)
-        marker = f" {ARROW}" if name in highlight else "  "
-        print(f"  {name:<14} {bar}   {value:.4f}{marker}")
+def format_duration(seconds: float) -> str:
+    """Human-readable duration, scaled to its own magnitude: '42s', '7m13s',
+    '2h05m'. A cache build that takes 40 seconds and a fold that takes four
+    hours both get a figure worth reading, rather than everything short
+    collapsing to '0h00m'."""
+    seconds = max(0.0, float(seconds))
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    hours, remainder = divmod(int(seconds), 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m{secs:02d}s"
 
 
-def print_signal_chain() -> None:
-    """
-    The deterministic front end, named for what each stage actually is.
+class ProgressReporter:
+    """A throttled, line-oriented progress report for piped logs: one
+    complete line at most every PROGRESS_INTERVAL_S, no carriage returns.
+    Supports the slice of the tqdm API this project uses (iteration, update,
+    set_postfix_str, set_description, close, context manager). leave=False
+    suppresses the completion line for short inner loops."""
 
-    This is the short-time analysis path every utterance takes before it reaches
-    either pathway, and it is worth printing once per run: the numbers below are
-    the analysis parameters every downstream result depends on.
-    """
-    from src import config
+    def __init__(self, iterable=None, description: str = "", total: Optional[int] = None,
+                 leave: bool = True, unit: str = "it",
+                 interval_s: float = PROGRESS_INTERVAL_S):
+        self.iterable = iterable
+        self.description = description
+        self.total = total if total is not None else _length_or_none(iterable)
+        self.leave = leave
+        self.unit = unit
+        self.interval_s = interval_s
+        self.n = 0
+        self.postfix = ""
+        self._start = time.monotonic()
+        self._last_emit = self._start
+        self._closed = False
 
-    frame_ms = config.MEL_KWARGS["n_fft"] / config.TARGET_SR * 1000
-    hop_ms = config.MEL_KWARGS["hop_length"] / config.TARGET_SR * 1000
-    n_frames = config.MAX_SAMPLES // config.MEL_KWARGS["hop_length"] + 1
+    # -- tqdm-compatible surface --------------------------------------------
+    def update(self, n: int = 1) -> None:
+        self.n += n
+        self._maybe_emit()
 
-    print_subheader("Front end — short-time analysis")
-    print_kv("Sampling rate", f"{config.TARGET_SR} Hz, mono")
-    print_kv("Voice activity detection", "Silero VAD (neural) — leading/trailing "
-             "silence trimmed, internal pauses preserved")
-    print_kv("Analysis window", f"{config.CLIP_SECONDS:.0f} s "
-                                f"({config.MAX_SAMPLES} samples, pad/truncate)")
-    print_kv("Frame length", f"{config.MEL_KWARGS['n_fft']} samples ({frame_ms:.0f} ms)")
-    print_kv("Frame shift", f"{config.MEL_KWARGS['hop_length']} samples ({hop_ms:.0f} ms)")
-    print_kv("Mel filterbank", f"{config.MEL_KWARGS['n_mels']} triangular filters")
-    print_kv("Cepstral coefficients", f"{config.N_MFCC} (DCT of the log-Mel spectrum)")
-    print_kv("Dynamic features", f"{DELTA} + {DELTA}{DELTA} {ARROW} {3 * config.N_MFCC}-dim per frame")
-    print_kv("Frames per utterance", f"~{n_frames}")
-    print()
-    print(f"  waveform {ARROW} Silero VAD {ARROW} STFT ({frame_ms:.0f} ms / {hop_ms:.0f} ms) "
-          f"{ARROW} Mel filterbank {ARROW} log {ARROW} DCT")
-    print(f"           {ARROW} {config.N_MFCC} MFCC + {DELTA} + {DELTA}{DELTA} "
-          f"{ARROW} {3 * config.N_MFCC}-dim  [Acoustic Pathway]")
-    print(f"  waveform {ARROW} wav2vec 2.0 (self-supervised, LoRA-adapted) "
-          f"{ARROW} {config.WAV2VEC_EMBED_DIM}-dim  [Deep Pathway]")
+    def set_postfix_str(self, postfix: str, refresh: bool = True) -> None:
+        self.postfix = postfix
+
+    def set_description(self, description: str) -> None:
+        self.description = description
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self.leave:
+            self._emit(final=True)
+
+    def __iter__(self):
+        for item in self.iterable:
+            yield item
+            self.update(1)
+        self.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+        return False
+
+    # -- rendering -----------------------------------------------------------
+    def _maybe_emit(self) -> None:
+        now = time.monotonic()
+        if now - self._last_emit >= self.interval_s:
+            self._emit()
+            self._last_emit = now
+
+    def _emit(self, final: bool = False) -> None:
+        elapsed = time.monotonic() - self._start
+        parts = [f"  {self.description:<36}"]
+
+        if self.total:
+            parts.append(f"{self.n:>7,}/{self.total:<7,}")
+            fraction = self.n / self.total
+            parts.append(f"{100 * fraction:3.0f}%")
+        else:
+            parts.append(f"{self.n:>7,} {self.unit}")
+
+        parts.append(f" elapsed {format_duration(elapsed)}")
+        if final:
+            # Below a second the elapsed time is mostly measurement noise, so a
+            # derived rate would be a made-up number rather than a slow one.
+            if elapsed >= 1.0:
+                parts.append(f" ({self.n / elapsed:,.1f} {self.unit}/s)")
+        elif self.total and self.n:
+            remaining = elapsed * (self.total - self.n) / self.n
+            parts.append(f" eta {format_duration(remaining)}")
+        if self.postfix:
+            parts.append(f"  {self.postfix}")
+
+        print("".join(parts), flush=True)
 
 
-def print_architecture(model, model_name: str = "") -> None:
-    """
-    Per-pathway dimensionality and trainable-parameter accounting.
-
-    The trainable/total split is the point of the LoRA argument and is worth
-    stating numerically: the backbone stays frozen while a small set of
-    rank-decomposition adapters carries the adaptation to pathological speech.
-    """
-    print_subheader(f"Architecture — {model_name or model.__class__.__name__}")
-
-    total = sum(p.numel() for p in model.parameters())
-    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-
-    for name, module in model.named_children():
-        module_total = sum(p.numel() for p in module.parameters())
-        if module_total == 0:
-            continue
-        module_trainable = sum(p.numel() for p in module.parameters() if p.requires_grad)
-        share = 100.0 * module_trainable / module_total if module_total else 0.0
-        print_kv(f"  {name}", f"{module_trainable:>11,} / {module_total:>11,} trainable "
-                              f"({share:5.1f}%)")
-
-    embed_dim = getattr(model, "embed_dim", None)
-    if embed_dim is not None:
-        print_kv("Fused embedding", f"{embed_dim}-dim")
-
-    print_kv("TOTAL trainable", f"{trainable:,} / {total:,} "
-                                f"({100.0 * trainable / total:.2f}%)")
-    if trainable < total:
-        print_note("The frozen remainder is wav2vec 2.0's pre-trained backbone — "
-                   "only the adapters and head learn.")
-
-
-def print_fold_progress(fold_id: str, index: int, total: int,
-                        n_train: int, n_val: int, n_test: int) -> None:
-    """One fold's header inside a cross-validation run."""
-    print()
-    print(f"{H_LIGHT * LINE_WIDTH}")
-    print(f"  FOLD {index}/{total}  {V}  held-out speaker: {fold_id}  {V}  "
-          f"train {n_train:,} / val {n_val:,} / test {n_test:,}")
-    print(f"{H_LIGHT * LINE_WIDTH}")
+def _length_or_none(iterable) -> Optional[int]:
+    """len(iterable) where it is cheap, else None — generators and
+    ProcessPoolExecutor.map results have no length, and asking is not an error."""
+    try:
+        return len(iterable)
+    except TypeError:
+        return None
 
 
 def progress(iterable, description: str, total: Optional[int] = None,
              leave: bool = True, unit: str = "it"):
-    """
-    A tqdm progress bar with the project's house style.
+    """Progress for a long loop (or, with iterable=None, a manual counter):
+    a text tqdm bar when config.USE_TQDM (redrawn in place in Jupyter and
+    saved in its final state), else the throttled ProgressReporter."""
+    from src import config
+    if getattr(config, "USE_TQDM", False):
+        try:
+            from tqdm import tqdm
+            return tqdm(iterable, desc=f"  {description}", total=total, leave=leave, unit=unit,
+                        file=sys.stdout, ncols=100, mininterval=0.5, smoothing=0.1,
+                        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} "
+                                   "[{elapsed}<{remaining}, {rate_fmt}]{postfix}")
+        except ImportError:
+            pass
+    return ProgressReporter(iterable, description=description, total=total,
+                            leave=leave, unit=unit)
 
-    Wrapped in one place so every long-running loop (feature extraction, epochs,
-    embedding passes) reports identically, and so tqdm stays a single import to
-    swap if it is ever unavailable.
 
-    Deliberately `tqdm.std.tqdm` (plain ANSI text), not `tqdm.auto` /
-    `tqdm.notebook`. The ipywidgets-backed notebook bar only updates live in a
-    *connected* kernel — once a notebook is saved, reopened, or viewed statically
-    (VS Code preview, GitHub, this repo's committed execution outputs), only the
-    frozen 0% snapshot from bar-creation is shown. Plain-text `\r` updates are
-    written straight into the cell's stream output, so both Jupyter/VS Code (which
-    replay `\r` correctly) and static renderers show the true final bar.
-    """
-    from tqdm import tqdm
-
-    return tqdm(iterable, desc=f"  {description}", total=total, leave=leave,
-                unit=unit, ncols=100, mininterval=0.1, file=sys.stdout,
-                bar_format=(
-                    "{desc:<34} {percentage:3.0f}%|{bar}| "
-                    "{n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]"))
+def silence_library_progress() -> None:
+    """Silence Hugging Face progress bars and demote Transformers logging to
+    errors — the model is rebuilt every fold, and the checkpoint's discarded
+    CTC head ('lm_head' unexpected keys) is expected."""
+    try:
+        from huggingface_hub.utils import disable_progress_bars
+        disable_progress_bars()
+    except Exception:
+        pass
+    try:
+        from transformers.utils import logging as hf_logging
+        hf_logging.set_verbosity_error()
+        hf_logging.disable_progress_bar()
+    except Exception:
+        pass
